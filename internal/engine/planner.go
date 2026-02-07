@@ -16,6 +16,11 @@ import (
 	"greenloop/internal/runners"
 )
 
+type PlannerStreamUpdate struct {
+	Kind string
+	Text string
+}
+
 type plannerSession struct {
 	goal string
 
@@ -107,6 +112,14 @@ func (e *Engine) PlanningAppendAnswer(answer string) error {
 }
 
 func (e *Engine) PlanningNext(ctx context.Context) (PlannerMessage, string, error) {
+	return e.planningNextImpl(ctx, nil)
+}
+
+func (e *Engine) PlanningNextStream(ctx context.Context, onUpdate func(PlannerStreamUpdate)) (PlannerMessage, string, error) {
+	return e.planningNextImpl(ctx, onUpdate)
+}
+
+func (e *Engine) planningNextImpl(ctx context.Context, onUpdate func(PlannerStreamUpdate)) (PlannerMessage, string, error) {
 	if e.planner == nil {
 		return PlannerMessage{}, "", errors.New("planning run not started")
 	}
@@ -117,6 +130,14 @@ func (e *Engine) PlanningNext(ctx context.Context) (PlannerMessage, string, erro
 		return PlannerMessage{}, "", err
 	}
 
+	maxPromptBytes := e.Config.Limits.PlannerMaxPromptBytes
+	if maxPromptBytes <= 0 {
+		maxPromptBytes = e.Config.Limits.MaxContextBytes
+	}
+	if maxPromptBytes <= 0 {
+		maxPromptBytes = 200_000
+	}
+
 	var b strings.Builder
 	b.Write(basePrompt)
 	b.WriteString("\n\n")
@@ -124,6 +145,12 @@ func (e *Engine) PlanningNext(ctx context.Context) (PlannerMessage, string, erro
 	b.WriteString("user_goal: ")
 	b.WriteString(e.planner.goal)
 	b.WriteString("\n")
+
+	repoCtx := buildRepoContext(e.RepoRoot, clampInt(maxPromptBytes/2, 10_000, 150_000))
+	b.WriteString("repo_context:\n")
+	b.WriteString(repoCtx)
+	b.WriteString("\n")
+
 	b.WriteString("conversation_jsonl:\n")
 	for _, line := range e.planner.transcript {
 		b.WriteString(line)
@@ -131,15 +158,100 @@ func (e *Engine) PlanningNext(ctx context.Context) (PlannerMessage, string, erro
 	}
 	b.WriteString("\nReturn the next JSON message now.\n")
 	prompt := b.String()
+	if len(prompt) > maxPromptBytes {
+		// Keep the beginning (instructions) and the end (recent transcript) by truncating the middle.
+		keepHead := clampInt(maxPromptBytes/3, 20_000, 80_000)
+		keepTail := maxPromptBytes - keepHead - 32
+		if keepTail < 10_000 {
+			keepTail = 10_000
+		}
+		head := prompt[:minInt(len(prompt), keepHead)]
+		tail := prompt[maxInt(0, len(prompt)-keepTail):]
+		prompt = head + "\n...(prompt truncated)...\n" + tail
+	}
 
 	agentCfg := e.Config.Agents[e.Config.Planning.PlannerAgent]
 
 	var stdout, stderr []byte
+	var out string
+	var usedJSONEvents bool
+
 	switch agentCfg.Cmd {
 	case "internal:fake-planner":
 		stdout, stderr, err = runners.FakePlanner(prompt)
 	default:
-		stdout, stderr, err = runners.RunOneShot(ctx, agentCfg.Cmd, prompt)
+		usedJSONEvents = cmdHasFlag(agentCfg.Cmd, "--json")
+		if !usedJSONEvents {
+			stdout, stderr, err = runners.RunOneShot(ctx, agentCfg.Cmd, prompt)
+		} else if onUpdate == nil {
+			stdout, stderr, err = runners.RunOneShot(ctx, agentCfg.Cmd, prompt)
+			agentMsg := extractCodexAgentMessageJSONL(string(stdout))
+			if strings.TrimSpace(agentMsg) != "" {
+				out = agentMsg
+			}
+		} else {
+			var finalAgentMsg string
+			var reasoningChunks []string
+			maxReasoningChunks := 40
+
+			stdout, stderr, err = runners.RunOneShotStreaming(ctx, agentCfg.Cmd, prompt, runners.StreamCallbacks{
+				OnStdoutLine: func(line string) {
+					// codex exec --json emits JSON events per line
+					// Example:
+					// {"type":"item.completed","item":{"type":"reasoning","text":"..."}}
+					var ev codexJSONEvent
+					if json.Unmarshal([]byte(line), &ev) != nil {
+						return
+					}
+					if ev.Type != "item.completed" && ev.Type != "item.delta" && ev.Type != "item.started" {
+						if onUpdate != nil && (ev.Type == "turn.started" || ev.Type == "turn.completed") {
+							onUpdate(PlannerStreamUpdate{Kind: "event", Text: ev.Type})
+						}
+						return
+					}
+					if ev.Item == nil {
+						return
+					}
+
+					switch ev.Item.Type {
+					case "reasoning":
+						if strings.TrimSpace(ev.Item.Text) == "" {
+							return
+						}
+						reasoningChunks = append(reasoningChunks, ev.Item.Text)
+						if len(reasoningChunks) > maxReasoningChunks {
+							reasoningChunks = reasoningChunks[len(reasoningChunks)-maxReasoningChunks:]
+						}
+						if onUpdate != nil {
+							onUpdate(PlannerStreamUpdate{Kind: "reasoning", Text: ev.Item.Text})
+						}
+					case "agent_message":
+						if strings.TrimSpace(ev.Item.Text) == "" {
+							return
+						}
+						finalAgentMsg = ev.Item.Text
+						if onUpdate != nil {
+							onUpdate(PlannerStreamUpdate{Kind: "agent_message", Text: ev.Item.Text})
+						}
+					}
+				},
+				OnStderrLine: func(line string) {
+					if onUpdate != nil && strings.TrimSpace(line) != "" {
+						onUpdate(PlannerStreamUpdate{Kind: "stderr", Text: line})
+					}
+				},
+			})
+
+			// Prefer the agent_message payload as the planner protocol output.
+			if strings.TrimSpace(finalAgentMsg) == "" {
+				finalAgentMsg = extractCodexAgentMessageJSONL(string(stdout))
+			}
+			if strings.TrimSpace(finalAgentMsg) != "" {
+				out = finalAgentMsg
+			}
+
+			_ = reasoningChunks
+		}
 	}
 	if err != nil {
 		_ = e.events.Append(Event{
@@ -150,11 +262,21 @@ func (e *Engine) PlanningNext(ctx context.Context) (PlannerMessage, string, erro
 		return PlannerMessage{}, string(append(stdout, stderr...)), err
 	}
 
-	out := string(stdout)
+	if out == "" {
+		out = string(stdout)
+	}
 	if strings.TrimSpace(out) == "" {
 		out = string(stderr)
 	}
 
+	if usedJSONEvents && !strings.HasPrefix(strings.TrimSpace(out), "{") {
+		// We expect out to be planner JSON object (agent_message). If not, it usually means
+		// the JSONL stream did not contain agent_message for some reason.
+		return PlannerMessage{}, string(append(stdout, stderr...)), errors.New("codex --json stream missing agent_message")
+	}
+
+	// If we used JSON events, the agent_message text should be a JSON object already.
+	// Fall back to the previous behavior (extractJSONObject) for robustness.
 	rawObj, err := extractJSONObject(out)
 	if err != nil {
 		_ = e.events.Append(Event{
@@ -162,6 +284,10 @@ func (e *Engine) PlanningNext(ctx context.Context) (PlannerMessage, string, erro
 			Kind: "planner_parse_error",
 			Data: map[string]any{"error": err.Error(), "raw": out},
 		})
+		if usedJSONEvents {
+			// Help the user: include stdout/stderr if the agent output was JSON events.
+			return PlannerMessage{}, string(append(stdout, stderr...)), err
+		}
 		return PlannerMessage{}, out, err
 	}
 
@@ -226,6 +352,71 @@ func (e *Engine) PlanningNext(ctx context.Context) (PlannerMessage, string, erro
 	default:
 		return PlannerMessage{}, rawLine, fmt.Errorf("unknown planner message type: %q", msg.Type)
 	}
+}
+
+type codexJSONEvent struct {
+	Type string `json:"type"`
+	Item *struct {
+		ID   string `json:"id"`
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"item,omitempty"`
+}
+
+func extractCodexAgentMessageJSONL(jsonl string) string {
+	// Walk the full stream and return the last agent_message text.
+	// codex exec --json emits one JSON object per line.
+	var last string
+	for _, line := range strings.Split(jsonl, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var ev codexJSONEvent
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		if ev.Type != "item.completed" || ev.Item == nil {
+			continue
+		}
+		if ev.Item.Type == "agent_message" && strings.TrimSpace(ev.Item.Text) != "" {
+			last = ev.Item.Text
+		}
+	}
+	return last
+}
+
+func cmdHasFlag(cmdline string, flag string) bool {
+	for _, t := range strings.Fields(cmdline) {
+		if t == flag {
+			return true
+		}
+	}
+	return false
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func extractJSONObject(s string) ([]byte, error) {

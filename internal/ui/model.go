@@ -25,6 +25,13 @@ const (
 	phaseError
 )
 
+type questionStage int
+
+const (
+	questionCompose questionStage = iota
+	questionConfirm
+)
+
 type overlay int
 
 const (
@@ -34,6 +41,21 @@ const (
 )
 
 type plannerResultMsg struct {
+	msg PlannerMsgView
+	raw string
+	err error
+}
+
+type plannerStreamStartedMsg struct{}
+
+type plannerProgressMsg struct {
+	seq  int
+	kind string
+	text string
+}
+
+type plannerStreamDoneMsg struct {
+	seq int
 	msg PlannerMsgView
 	raw string
 	err error
@@ -63,7 +85,9 @@ type model struct {
 	suggestions   []string
 	allowFreeText bool
 	suggestionIdx int
-	focusSuggest  bool
+
+	qStage        questionStage
+	pendingAnswer string
 
 	planSummary string
 
@@ -76,6 +100,19 @@ type model struct {
 
 	mainScroll int
 	rawScroll  int
+
+	ctrlCArmed   bool
+	ctrlCArmedAt time.Time
+
+	thinkingStartedAt  time.Time
+	thinkingTimeoutSec int
+
+	thinkingReasoning string
+	thinkingStderr    []string
+
+	plannerStreamCh chan tea.Msg
+	streamSeq       int
+	activeStreamSeq int
 }
 
 func Run(eng *engine.Engine) error {
@@ -124,14 +161,18 @@ func newModel(eng *engine.Engine) model {
 			m.suggestions = res.Question.SuggestedAnswers
 			m.allowFreeText = res.Question.AllowFreeText
 			m.suggestionIdx = 0
-			m.focusSuggest = !m.allowFreeText
-			if m.allowFreeText {
-				m.answerInput.Focus()
-			} else {
-				m.answerInput.Blur()
-			}
+			m.qStage = questionCompose
+			m.pendingAnswer = ""
+			m.answerInput.Focus()
 		case res.NeedsNext:
 			m.phase = phaseThinking
+			m.thinkingStartedAt = time.Now()
+			m.thinkingTimeoutSec = clamp(eng.Config.Limits.LLMTimeoutSecDefault, 1, 24*60*60)
+			m.thinkingReasoning = ""
+			m.thinkingStderr = nil
+			m.plannerStreamCh = make(chan tea.Msg, 128)
+			m.streamSeq++
+			m.activeStreamSeq = m.streamSeq
 		default:
 			m.phase = phaseGoal
 		}
@@ -143,7 +184,7 @@ func newModel(eng *engine.Engine) model {
 func (m model) Init() tea.Cmd {
 	switch m.phase {
 	case phaseThinking:
-		return tea.Batch(m.spin.Tick, m.plannerNextCmd())
+		return tea.Batch(m.spin.Tick, m.startPlannerStreamCmd())
 	case phaseQuestion, phaseGoal:
 		return textinput.Blink
 	default:
@@ -165,6 +206,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch msg.String() {
 			case "esc", "q", "v", "?":
 				m.overlay = overlayNone
+				m.ctrlCArmed = false
 				return m, nil
 			case "up", "k":
 				if m.overlay == overlayRaw {
@@ -204,8 +246,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		// Double Ctrl+C to quit (avoid accidental exits).
+		if msg.String() == "ctrl+c" {
+			now := time.Now()
+			if m.ctrlCArmed && now.Sub(m.ctrlCArmedAt) <= 1500*time.Millisecond {
+				return m, tea.Quit
+			}
+			m.ctrlCArmed = true
+			m.ctrlCArmedAt = now
+			m.status = "Press Ctrl+C again to quit"
+			return m, nil
+		}
+		m.ctrlCArmed = false
+
 		switch msg.String() {
-		case "ctrl+c", "q":
+		case "q":
 			return m, tea.Quit
 		case "?":
 			m.overlay = overlayHelp
@@ -231,13 +286,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.suggestions = nil
 			m.allowFreeText = false
 			m.suggestionIdx = 0
-			m.focusSuggest = false
+			m.qStage = questionCompose
+			m.pendingAnswer = ""
 			m.planSummary = ""
 			m.lastRaw = ""
 			m.err = nil
 			m.status = ""
 			m.mainScroll = 0
 			m.rawScroll = 0
+			m.plannerStreamCh = nil
+			m.activeStreamSeq = 0
 			return m, textinput.Blink
 		}
 
@@ -258,7 +316,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 				m.status = ""
 				m.phase = phaseThinking
-				return m, tea.Batch(m.spin.Tick, m.plannerNextCmd())
+				m.thinkingStartedAt = time.Now()
+				m.thinkingTimeoutSec = clamp(m.eng.Config.Limits.LLMTimeoutSecDefault, 1, 24*60*60)
+				m.thinkingReasoning = ""
+				m.thinkingStderr = nil
+				m.plannerStreamCh = make(chan tea.Msg, 128)
+				m.streamSeq++
+				m.activeStreamSeq = m.streamSeq
+				return m, tea.Batch(m.spin.Tick, m.startPlannerStreamCmd())
 			}
 
 			var cmd tea.Cmd
@@ -267,85 +332,83 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case phaseQuestion:
 			switch msg.String() {
-			case "tab":
-				if len(m.suggestions) == 0 {
-					return m, nil
-				}
-				if !m.allowFreeText {
-					m.focusSuggest = true
-					m.answerInput.Blur()
-					return m, nil
-				}
-
-				m.focusSuggest = !m.focusSuggest
-				if m.focusSuggest {
-					m.answerInput.Blur()
-				} else {
+			case "esc":
+				if m.qStage == questionConfirm {
+					m.qStage = questionCompose
+					m.pendingAnswer = ""
 					m.answerInput.Focus()
+					return m, nil
 				}
-				return m, nil
 			case "up", "k":
-				if m.focusSuggest && len(m.suggestions) > 0 {
+				if m.qStage == questionCompose && len(m.suggestions) > 0 {
 					m.suggestionIdx = max(0, m.suggestionIdx-1)
 					return m, nil
 				}
 			case "down", "j":
-				if m.focusSuggest && len(m.suggestions) > 0 {
+				if m.qStage == questionCompose && len(m.suggestions) > 0 {
 					m.suggestionIdx = min(len(m.suggestions)-1, m.suggestionIdx+1)
 					return m, nil
 				}
 			case "enter":
-				ans := strings.TrimSpace(m.answerInput.Value())
+				switch m.qStage {
+				case questionCompose:
+					ans := strings.TrimSpace(m.answerInput.Value())
 
-				// Priority:
-				// 1) typed answer (if allowed and not empty and focus is on input)
-				// 2) selected suggestion (if any)
-				// 3) nothing
-				if m.allowFreeText && !m.focusSuggest && ans != "" {
+					// Stage 1: pick what we intend to send.
+					// Priority:
+					// 1) typed answer (if allowed and not empty)
+					// 2) selected suggestion (if any)
+					// 3) nothing
+					if m.allowFreeText && ans != "" {
+						m.pendingAnswer = ans
+					} else if len(m.suggestions) > 0 {
+						m.suggestionIdx = clamp(m.suggestionIdx, 0, len(m.suggestions)-1)
+						m.pendingAnswer = m.suggestions[m.suggestionIdx]
+					} else {
+						m.status = "Nothing to send"
+						return m, nil
+					}
+
+					m.status = ""
+					m.qStage = questionConfirm
+					m.answerInput.Blur()
+					return m, nil
+
+				case questionConfirm:
+					// Stage 2: confirm + send.
+					ans := strings.TrimSpace(m.pendingAnswer)
+					if ans == "" {
+						m.qStage = questionCompose
+						m.answerInput.Focus()
+						return m, nil
+					}
 					if err := m.eng.PlanningAppendAnswer(ans); err != nil {
 						m.phase = phaseError
 						m.err = err
 						return m, nil
 					}
-				} else if len(m.suggestions) > 0 {
-					m.suggestionIdx = clamp(m.suggestionIdx, 0, len(m.suggestions)-1)
-					if err := m.eng.PlanningAppendAnswer(m.suggestions[m.suggestionIdx]); err != nil {
-						m.phase = phaseError
-						m.err = err
-						return m, nil
-					}
-				} else {
-					m.status = "Nothing to send"
-					return m, nil
-				}
 
-				m.status = ""
-				m.answerInput.SetValue("")
-				if m.allowFreeText && !m.focusSuggest {
-					m.answerInput.Focus()
-				}
-				m.phase = phaseThinking
-				return m, tea.Batch(m.spin.Tick, m.plannerNextCmd())
-			default:
-				// Quick pick suggestions with 1-9.
-				if len(msg.String()) == 1 && msg.String()[0] >= '1' && msg.String()[0] <= '9' {
-					idx := int(msg.String()[0] - '1')
-					if idx >= 0 && idx < len(m.suggestions) {
-						if err := m.eng.PlanningAppendAnswer(m.suggestions[idx]); err != nil {
-							m.phase = phaseError
-							m.err = err
-							return m, nil
-						}
-						m.status = ""
-						m.answerInput.SetValue("")
-						m.phase = phaseThinking
-						return m, tea.Batch(m.spin.Tick, m.plannerNextCmd())
+					m.pendingAnswer = ""
+					m.qStage = questionCompose
+					m.status = ""
+					m.answerInput.SetValue("")
+					if m.allowFreeText {
+						m.answerInput.Focus()
 					}
+					m.phase = phaseThinking
+					m.thinkingStartedAt = time.Now()
+					m.thinkingTimeoutSec = clamp(m.eng.Config.Limits.LLMTimeoutSecDefault, 1, 24*60*60)
+					m.thinkingReasoning = ""
+					m.thinkingStderr = nil
+					m.plannerStreamCh = make(chan tea.Msg, 128)
+					m.streamSeq++
+					m.activeStreamSeq = m.streamSeq
+					return m, tea.Batch(m.spin.Tick, m.startPlannerStreamCmd())
 				}
 			}
 
 			var cmd tea.Cmd
-			if m.allowFreeText && !m.focusSuggest {
+			if m.allowFreeText && m.qStage == questionCompose {
 				m.answerInput, cmd = m.answerInput.Update(msg)
 				return m, cmd
 			}
@@ -399,6 +462,71 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case plannerStreamStartedMsg:
+		if m.phase == phaseThinking && m.plannerStreamCh != nil {
+			return m, waitPlannerStreamMsg(m.plannerStreamCh)
+		}
+		return m, nil
+
+	case plannerProgressMsg:
+		if m.phase != phaseThinking || msg.seq != m.activeStreamSeq {
+			return m, nil
+		}
+		switch msg.kind {
+		case "reasoning":
+			m.thinkingReasoning = keepTail(msg.text, 8000)
+		case "stderr":
+			if strings.TrimSpace(msg.text) != "" {
+				m.thinkingStderr = append(m.thinkingStderr, msg.text)
+				if len(m.thinkingStderr) > 10 {
+					m.thinkingStderr = m.thinkingStderr[len(m.thinkingStderr)-10:]
+				}
+			}
+		}
+		if m.plannerStreamCh != nil {
+			return m, waitPlannerStreamMsg(m.plannerStreamCh)
+		}
+		return m, nil
+
+	case plannerStreamDoneMsg:
+		if msg.seq != m.activeStreamSeq {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.phase = phaseError
+			m.err = msg.err
+			m.lastRaw = msg.raw
+			m.status = ""
+			m.mainScroll = 0
+			return m, nil
+		}
+
+		m.lastRaw = msg.raw
+		m.status = ""
+		m.mainScroll = 0
+		m.plannerStreamCh = nil
+
+		switch msg.msg.Type {
+		case "QUESTION":
+			m.phase = phaseQuestion
+			m.question = msg.msg.Question
+			m.suggestions = msg.msg.SuggestedAnswers
+			m.allowFreeText = msg.msg.AllowFreeText
+			m.suggestionIdx = clamp(m.suggestionIdx, 0, max(0, len(m.suggestions)-1))
+			m.qStage = questionCompose
+			m.pendingAnswer = ""
+			m.answerInput.Focus()
+			return m, nil
+		case "PLAN":
+			m.phase = phasePlan
+			m.planSummary = msg.msg.PlanSummary
+			return m, nil
+		default:
+			m.phase = phaseError
+			m.err = fmt.Errorf("unknown message type: %s", msg.msg.Type)
+			return m, nil
+		}
+
 	case plannerResultMsg:
 		if msg.err != nil {
 			m.phase = phaseError
@@ -419,13 +547,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.question = msg.msg.Question
 			m.suggestions = msg.msg.SuggestedAnswers
 			m.allowFreeText = msg.msg.AllowFreeText
-			m.suggestionIdx = 0
-			m.focusSuggest = !m.allowFreeText
-			if m.allowFreeText {
-				m.answerInput.Focus()
-			} else {
-				m.answerInput.Blur()
-			}
+			m.suggestionIdx = clamp(m.suggestionIdx, 0, max(0, len(m.suggestions)-1))
+			m.answerInput.Focus()
 			return m, nil
 		case "PLAN":
 			m.phase = phasePlan
@@ -495,10 +618,40 @@ func (m model) View() string {
 		return header + st.panel.Render(body) + "\n" + footer
 
 	case phaseThinking:
+		elapsed := time.Since(m.thinkingStartedAt).Round(time.Second)
+		timeout := time.Duration(m.thinkingTimeoutSec) * time.Second
+		remaining := timeout - elapsed
+		if remaining < 0 {
+			remaining = 0
+		}
+		goal := strings.TrimSpace(m.eng.PlanningGoal())
+		if goal == "" {
+			goal = "(no goal)"
+		}
+		reasoning := strings.TrimSpace(m.thinkingReasoning)
+		if reasoning == "" {
+			reasoning = "(no reasoning yet)"
+		}
+		stderr := ""
+		if len(m.thinkingStderr) > 0 {
+			stderr = st.h2.Render("stderr (tail)") + "\n" + st.dim.Render(strings.Join(m.thinkingStderr, "\n")) + "\n\n"
+		}
 		body := st.h1.Render("Planning") + "\n" +
-			fmt.Sprintf("%s %s\n\n", st.spin.Render(m.spin.View()), "Thinking...") +
-			st.dim.Render("This can take a while depending on your agent and timeout settings.") + "\n\n" +
-			st.dim.Render("q quit  |  n new  |  ? help  |  v raw")
+			fmt.Sprintf("%s %s  %s\n\n", st.spin.Render(m.spin.View()), "Running agent...", st.dim.Render(fmt.Sprintf("elapsed %s, remaining %s", elapsed, remaining))) +
+			st.h2.Render("Context") + "\n" +
+			st.dim.Render("goal: ") + wrapPreserveNewlines(goal, clamp(m.width-18, 20, 120)) + "\n\n" +
+			st.h2.Render("Reasoning") + "\n" +
+			scrollBlock(reasoning, 8, 0, clamp(m.width-12, 30, 120)) + "\n\n" +
+			stderr +
+			st.h2.Render("I/O") + "\n" +
+			fmt.Sprintf("prompt: %s\nschema: %s\nartifacts: %s, %s\n\n",
+				m.eng.Config.Planning.PromptFile,
+				m.eng.Config.Planning.PlanOutput.Schema,
+				m.eng.Config.Planning.PlanOutput.JSON,
+				m.eng.Config.Planning.PlanOutput.MD,
+			) +
+			st.dim.Render("Tip: press v to inspect raw output if it errors.") + "\n\n" +
+			st.dim.Render("Ctrl+C twice to quit  |  n new  |  ? help  |  v raw")
 		return header + st.panel.Render(body) + "\n" + footer
 
 	case phaseQuestion:
@@ -511,25 +664,29 @@ func (m model) View() string {
 		if len(m.suggestions) > 0 {
 			b.WriteString(st.h2.Render("Suggested answers"))
 			b.WriteString("\n")
-			b.WriteString(renderSuggestions(st, m.suggestions, m.suggestionIdx, m.focusSuggest))
+			b.WriteString(renderSuggestions(st, m.suggestions, m.suggestionIdx, m.qStage == questionCompose))
 			b.WriteString("\n")
 		}
 
-		if !m.allowFreeText {
-			b.WriteString(st.dim.Render("Free text is disabled by planner. Pick a suggestion.") + "\n\n")
-		} else {
-			if m.focusSuggest {
-				b.WriteString(st.dim.Render("Tab switches focus. Enter sends selected suggestion.") + "\n\n")
+		switch m.qStage {
+		case questionCompose:
+			if !m.allowFreeText {
+				b.WriteString(st.dim.Render("Free text is disabled by planner. Use Up/Down then Enter.") + "\n\n")
 			} else {
-				b.WriteString(st.dim.Render("Tab switches focus. Enter sends typed answer (or suggestion if empty).") + "\n\n")
+				b.WriteString(st.dim.Render("Up/Down selects a suggestion. Type your own answer. Enter goes to confirm.") + "\n\n")
+				b.WriteString(st.h2.Render("Your answer"))
+				b.WriteString("\n")
+				b.WriteString(m.answerInput.View())
+				b.WriteString("\n\n")
 			}
-			b.WriteString(st.h2.Render("Your answer"))
+			b.WriteString(st.dim.Render("up/down select  |  enter confirm  |  v raw  |  ? help  |  n new  |  q quit"))
+		case questionConfirm:
+			b.WriteString(st.h2.Render("Confirm answer"))
 			b.WriteString("\n")
-			b.WriteString(m.answerInput.View())
+			b.WriteString(st.box.Render(wrapPreserveNewlines(m.pendingAnswer, clamp(m.width-20, 20, 120))))
 			b.WriteString("\n\n")
+			b.WriteString(st.dim.Render("enter send  |  esc back to edit  |  v raw  |  ? help  |  n new  |  q quit"))
 		}
-
-		b.WriteString(st.dim.Render("enter send  |  tab focus  |  1-9 quick pick  |  v raw  |  ? help  |  n new  |  q quit"))
 		return header + st.panel.Render(b.String()) + "\n" + footer
 
 	case phasePlan:
@@ -595,6 +752,81 @@ func (m model) plannerNextCmd() tea.Cmd {
 		default:
 			return plannerResultMsg{err: fmt.Errorf("unknown message type: %s", msg.Type), raw: raw}
 		}
+	}
+}
+
+func (m model) startPlannerStreamCmd() tea.Cmd {
+	return func() tea.Msg {
+		if m.plannerStreamCh == nil {
+			return plannerStreamStartedMsg{}
+		}
+
+		ch := m.plannerStreamCh
+		seq := m.activeStreamSeq
+		go func() {
+			ctx := context.Background()
+			timeoutSec := m.eng.Config.Limits.LLMTimeoutSecDefault
+			if timeoutSec <= 0 {
+				timeoutSec = 120
+			}
+			ctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+			defer cancel()
+
+			msg, raw, err := m.eng.PlanningNextStream(ctx, func(upd engine.PlannerStreamUpdate) {
+				select {
+				case ch <- plannerProgressMsg{seq: seq, kind: upd.Kind, text: upd.Text}:
+				default:
+					// If UI can't keep up, drop progress updates; final result still matters.
+				}
+			})
+			if err != nil {
+				ch <- plannerStreamDoneMsg{seq: seq, err: err, raw: raw}
+				close(ch)
+				return
+			}
+
+			switch msg.Type {
+			case "QUESTION":
+				ch <- plannerStreamDoneMsg{
+					seq: seq,
+					msg: PlannerMsgView{
+						Type:             "QUESTION",
+						Question:         msg.Question,
+						SuggestedAnswers: msg.SuggestedAnswers,
+						AllowFreeText:    msg.AllowFreeText,
+					},
+					raw: raw,
+				}
+			case "PLAN":
+				plan, _ := m.eng.PlanningPlan()
+				ch <- plannerStreamDoneMsg{
+					seq: seq,
+					msg: PlannerMsgView{
+						Type:        "PLAN",
+						PlanSummary: formatPlanSummary(plan),
+					},
+					raw: raw,
+				}
+			default:
+				ch <- plannerStreamDoneMsg{seq: seq, err: fmt.Errorf("unknown message type: %s", msg.Type), raw: raw}
+			}
+			close(ch)
+		}()
+
+		return plannerStreamStartedMsg{}
+	}
+}
+
+func waitPlannerStreamMsg(ch <-chan tea.Msg) tea.Cmd {
+	return func() tea.Msg {
+		if ch == nil {
+			return nil
+		}
+		msg, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return msg
 	}
 }
 
@@ -691,6 +923,7 @@ type uiStyles struct {
 	h1     lipgloss.Style
 	h2     lipgloss.Style
 	panel  lipgloss.Style
+	box    lipgloss.Style
 	dim    lipgloss.Style
 	rule   lipgloss.Style
 	footer lipgloss.Style
@@ -720,6 +953,10 @@ func styles(width int) uiStyles {
 			Border(border).
 			BorderForeground(dim).
 			Padding(1, 2),
+		box: lipgloss.NewStyle().
+			Border(border).
+			BorderForeground(dim).
+			Padding(0, 1),
 		dim:    lipgloss.NewStyle().Foreground(dim),
 		rule:   lipgloss.NewStyle().Foreground(dim),
 		footer: lipgloss.NewStyle().Foreground(dim),
@@ -742,9 +979,9 @@ func (m model) footerHint() string {
 	case phaseGoal:
 		return "enter start  |  ? help  |  q quit"
 	case phaseThinking:
-		return "q quit  |  n new  |  v raw  |  ? help"
+		return "Ctrl+C twice quit  |  n new  |  v raw  |  ? help"
 	case phaseQuestion:
-		return "enter send  |  tab focus  |  1-9 pick  |  v raw  |  n new  |  q quit"
+		return "up/down select  |  enter confirm/send  |  esc back  |  v raw  |  n new  |  q quit"
 	case phasePlan:
 		return "up/down scroll  |  v raw  |  n new  |  q quit"
 	case phaseError:
@@ -782,7 +1019,8 @@ func helpText() string {
 Keys
 
 Global:
-  q, ctrl+c        Quit
+  q               Quit
+  ctrl+c, ctrl+c  Quit (double-press)
   n               New run (reset)
   ?               Help
   v               View raw planner output (if available)
@@ -791,11 +1029,10 @@ Global:
 Goal:
   enter           Start planning
 
-Question:
-  tab             Switch focus between typed answer and suggestions
-  up/down         Navigate suggestions (when focused)
-  1-9             Quick pick suggested answer
-  enter           Send (typed answer if allowed and not empty, otherwise selected suggestion)
+ Question:
+  up/down         Navigate suggestions
+  enter           Confirm, then send
+  esc             Back to edit (from confirm stage)
 
 Plan / Error:
   up/down, pgup/pgdn, home   Scroll
@@ -842,4 +1079,11 @@ func clamp(v, lo, hi int) int {
 		return hi
 	}
 	return v
+}
+
+func keepTail(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	return s[len(s)-maxBytes:]
 }

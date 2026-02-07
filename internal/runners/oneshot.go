@@ -1,9 +1,11 @@
 package runners
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -35,6 +37,74 @@ func RunOneShot(ctx context.Context, cmdline string, stdin string) (stdout, stde
 	err = cmd.Run()
 	_ = start // reserved for future telemetry
 	return outBuf.Bytes(), errBuf.Bytes(), err
+}
+
+type StreamCallbacks struct {
+	OnStdoutLine func(line string)
+	OnStderrLine func(line string)
+}
+
+// RunOneShotStreaming runs cmdline with stdin and streams stdout/stderr line-by-line to callbacks.
+// It also returns the full stdout/stderr buffers for diagnostics.
+func RunOneShotStreaming(ctx context.Context, cmdline string, stdin string, cb StreamCallbacks) (stdout, stderr []byte, err error) {
+	tokens := strings.Fields(cmdline)
+	if len(tokens) == 0 {
+		return nil, nil, fmt.Errorf("empty command")
+	}
+
+	env, argv, err := splitEnvAndArgv(tokens)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Stdin = strings.NewReader(stdin)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var outBuf, errBuf bytes.Buffer
+
+	start := time.Now()
+	if err := cmd.Start(); err != nil {
+		_ = start
+		return nil, nil, err
+	}
+
+	readLines := func(r io.Reader, dst *bytes.Buffer, onLine func(string)) {
+		sc := bufio.NewScanner(r)
+		// Codex JSON events can be large; bump max token size.
+		sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			_, _ = dst.WriteString(line)
+			_ = dst.WriteByte('\n')
+			if onLine != nil {
+				onLine(line)
+			}
+		}
+	}
+
+	done := make(chan struct{}, 2)
+	go func() { readLines(stdoutPipe, &outBuf, cb.OnStdoutLine); done <- struct{}{} }()
+	go func() { readLines(stderrPipe, &errBuf, cb.OnStderrLine); done <- struct{}{} }()
+
+	// Wait for process end first, then wait for pipes readers to drain.
+	waitErr := cmd.Wait()
+	<-done
+	<-done
+	_ = start // reserved for future telemetry
+
+	return outBuf.Bytes(), errBuf.Bytes(), waitErr
 }
 
 func splitEnvAndArgv(tokens []string) (env []string, argv []string, err error) {
