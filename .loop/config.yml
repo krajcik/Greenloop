@@ -1,0 +1,42 @@
+version: 1
+
+project:
+  name: "greenloop"
+  repo_root: "."
+
+ui:
+  suggest_answers: 3
+  log_tail_lines: 200
+  allow_runtime_patching: true
+
+limits:
+  max_context_bytes: 200000
+  step_timeout_sec_default: 600
+  llm_timeout_sec_default: 120
+  parallel_checks_max: 4
+
+agents:
+  codex:
+    cmd: "codex"
+    input: "stdin"
+
+  # Offline smoke-test runner (no external LLM).
+  fake:
+    cmd: "internal:fake-planner"
+    input: "stdin"
+
+planning:
+  enabled: true
+  planner_agent: "codex"
+  prompt_file: ".loop/prompts/planner.md"
+  interactive: true
+
+  plan_output:
+    json: ".loop/artifacts/plan.json"
+    md: ".loop/artifacts/plan.md"
+    schema: ".loop/plan.schema.json"
+
+  constraints:
+    max_tasks: 25
+    require_gates: true
+

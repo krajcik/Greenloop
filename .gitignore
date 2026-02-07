@@ -1,0 +1,9 @@
+.DS_Store
+loop
+.idea/
+
+# Generated run state & artifacts
+.loop/run/
+.loop/artifacts/
+.docs
+.vendor
