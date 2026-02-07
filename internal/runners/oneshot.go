@@ -4,19 +4,28 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
 )
 
 func RunOneShot(ctx context.Context, cmdline string, stdin string) (stdout, stderr []byte, err error) {
-	args := strings.Fields(cmdline)
-	if len(args) == 0 {
+	tokens := strings.Fields(cmdline)
+	if len(tokens) == 0 {
 		return nil, nil, fmt.Errorf("empty command")
 	}
 
-	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	env, argv, err := splitEnvAndArgv(tokens)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Stdin = strings.NewReader(stdin)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
 
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
@@ -26,6 +35,51 @@ func RunOneShot(ctx context.Context, cmdline string, stdin string) (stdout, stde
 	err = cmd.Run()
 	_ = start // reserved for future telemetry
 	return outBuf.Bytes(), errBuf.Bytes(), err
+}
+
+func splitEnvAndArgv(tokens []string) (env []string, argv []string, err error) {
+	if len(tokens) == 0 {
+		return nil, nil, fmt.Errorf("empty command")
+	}
+
+	i := 0
+	if tokens[0] == "env" {
+		i = 1
+	}
+
+	for i < len(tokens) && looksLikeEnvAssign(tokens[i]) {
+		env = append(env, tokens[i])
+		i++
+	}
+
+	if i >= len(tokens) {
+		return nil, nil, fmt.Errorf("command has only env assignments, missing executable")
+	}
+
+	argv = tokens[i:]
+	return env, argv, nil
+}
+
+func looksLikeEnvAssign(s string) bool {
+	eq := strings.IndexByte(s, '=')
+	if eq <= 0 {
+		return false
+	}
+	key := s[:eq]
+	// Basic POSIX-ish env var name validation: [A-Za-z_][A-Za-z0-9_]*
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if i == 0 {
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+				return false
+			}
+			continue
+		}
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // FakePlanner is a minimal offline runner that follows the QUESTION/PLAN protocol.

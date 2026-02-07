@@ -17,7 +17,7 @@ limits:
 
 agents:
   codex:
-    cmd: "codex"
+    cmd: "ALL_PROXY=http://127.0.0.1:12334 HTTP_PROXY=http://127.0.0.1:12334 HTTPS_PROXY=http://127.0.0.1:12334 codex"
     input: "stdin"
 
   # Offline smoke-test runner (no external LLM).
