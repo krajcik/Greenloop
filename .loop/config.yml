@@ -17,7 +17,8 @@ limits:
 
 agents:
   codex:
-    cmd: "ALL_PROXY=http://127.0.0.1:12334 HTTP_PROXY=http://127.0.0.1:12334 HTTPS_PROXY=http://127.0.0.1:12334 codex"
+    # Use non-interactive mode; the planner is invoked with stdin/stdout pipes and may not have a TTY.
+    cmd: "ALL_PROXY=http://127.0.0.1:12334 HTTP_PROXY=http://127.0.0.1:12334 HTTPS_PROXY=http://127.0.0.1:12334 codex exec --color never --output-schema .loop/planner_message.schema.json -m gpt-5.3-codex -c model_reasoning_effort=xhigh"
     input: "stdin"
 
   # Offline smoke-test runner (no external LLM).
@@ -39,4 +40,3 @@ planning:
   constraints:
     max_tasks: 25
     require_gates: true
-

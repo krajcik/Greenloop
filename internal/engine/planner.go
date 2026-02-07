@@ -181,6 +181,13 @@ func (e *Engine) PlanningNext(ctx context.Context) (PlannerMessage, string, erro
 
 	switch msg.Type {
 	case "QUESTION":
+		if strings.TrimSpace(msg.Question) == "" {
+			return PlannerMessage{}, rawLine, errors.New("planner QUESTION missing question field")
+		}
+		if !msg.AllowFreeText && len(msg.SuggestedAnswers) == 0 {
+			return PlannerMessage{}, rawLine, errors.New("planner QUESTION must include suggested_answers when allow_free_text=false")
+		}
+
 		e.planner.lastQuestion = &PlannerQuestion{
 			Question:         msg.Question,
 			SuggestedAnswers: msg.SuggestedAnswers,

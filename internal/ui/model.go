@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -24,6 +25,14 @@ const (
 	phaseError
 )
 
+type overlay int
+
+const (
+	overlayNone overlay = iota
+	overlayHelp
+	overlayRaw
+)
+
 type plannerResultMsg struct {
 	msg PlannerMsgView
 	raw string
@@ -43,7 +52,8 @@ type PlannerMsgView struct {
 type model struct {
 	eng *engine.Engine
 
-	phase phase
+	phase   phase
+	overlay overlay
 
 	goalInput   textinput.Model
 	answerInput textinput.Model
@@ -52,14 +62,20 @@ type model struct {
 	question      string
 	suggestions   []string
 	allowFreeText bool
+	suggestionIdx int
+	focusSuggest  bool
 
 	planSummary string
 
 	lastRaw string
 	err     error
+	status  string
 
 	width  int
 	height int
+
+	mainScroll int
+	rawScroll  int
 }
 
 func Run(eng *engine.Engine) error {
@@ -72,7 +88,7 @@ func Run(eng *engine.Engine) error {
 
 func newModel(eng *engine.Engine) model {
 	goal := textinput.New()
-	goal.Placeholder = "Describe the goal for the planner"
+	goal.Placeholder = "Describe the goal (what do you want to achieve?)"
 	goal.Focus()
 	goal.CharLimit = 1000
 	goal.Width = 60
@@ -88,6 +104,7 @@ func newModel(eng *engine.Engine) model {
 	m := model{
 		eng:         eng,
 		phase:       phaseGoal,
+		overlay:     overlayNone,
 		goalInput:   goal,
 		answerInput: ans,
 		spin:        sp,
@@ -106,7 +123,13 @@ func newModel(eng *engine.Engine) model {
 			m.question = res.Question.Question
 			m.suggestions = res.Question.SuggestedAnswers
 			m.allowFreeText = res.Question.AllowFreeText
-			m.answerInput.Focus()
+			m.suggestionIdx = 0
+			m.focusSuggest = !m.allowFreeText
+			if m.allowFreeText {
+				m.answerInput.Focus()
+			} else {
+				m.answerInput.Blur()
+			}
 		case res.NeedsNext:
 			m.phase = phaseThinking
 		default:
@@ -133,24 +156,88 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		m.goalInput.Width = clamp(m.width-10, 20, 110)
+		m.answerInput.Width = clamp(m.width-10, 20, 110)
 		return m, nil
 
 	case tea.KeyMsg:
+		if m.overlay != overlayNone {
+			switch msg.String() {
+			case "esc", "q", "v", "?":
+				m.overlay = overlayNone
+				return m, nil
+			case "up", "k":
+				if m.overlay == overlayRaw {
+					m.rawScroll = max(0, m.rawScroll-1)
+				} else {
+					m.mainScroll = max(0, m.mainScroll-1)
+				}
+				return m, nil
+			case "down", "j":
+				if m.overlay == overlayRaw {
+					m.rawScroll++
+				} else {
+					m.mainScroll++
+				}
+				return m, nil
+			case "pgup":
+				if m.overlay == overlayRaw {
+					m.rawScroll = max(0, m.rawScroll-10)
+				} else {
+					m.mainScroll = max(0, m.mainScroll-10)
+				}
+				return m, nil
+			case "pgdown":
+				if m.overlay == overlayRaw {
+					m.rawScroll += 10
+				} else {
+					m.mainScroll += 10
+				}
+				return m, nil
+			case "home":
+				if m.overlay == overlayRaw {
+					m.rawScroll = 0
+				} else {
+					m.mainScroll = 0
+				}
+				return m, nil
+			}
+		}
+
 		switch msg.String() {
 		case "ctrl+c", "q":
 			return m, tea.Quit
+		case "?":
+			m.overlay = overlayHelp
+			m.mainScroll = 0
+			return m, nil
+		case "v":
+			if strings.TrimSpace(m.lastRaw) != "" {
+				m.overlay = overlayRaw
+				m.rawScroll = 0
+			} else {
+				m.status = "No raw planner output yet"
+			}
+			return m, nil
 		case "n":
 			_ = m.eng.Close()
 			m.phase = phaseGoal
+			m.overlay = overlayNone
 			m.goalInput.SetValue("")
 			m.goalInput.Focus()
 			m.answerInput.SetValue("")
+			m.answerInput.Blur()
 			m.question = ""
 			m.suggestions = nil
 			m.allowFreeText = false
+			m.suggestionIdx = 0
+			m.focusSuggest = false
 			m.planSummary = ""
 			m.lastRaw = ""
 			m.err = nil
+			m.status = ""
+			m.mainScroll = 0
+			m.rawScroll = 0
 			return m, textinput.Blink
 		}
 
@@ -160,6 +247,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "enter":
 				goal := strings.TrimSpace(m.goalInput.Value())
 				if goal == "" {
+					m.status = "Goal is empty"
 					return m, nil
 				}
 				if err := m.eng.StartPlanningRun(goal); err != nil {
@@ -168,6 +256,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 
+				m.status = ""
 				m.phase = phaseThinking
 				return m, tea.Batch(m.spin.Tick, m.plannerNextCmd())
 			}
@@ -178,44 +267,128 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case phaseQuestion:
 			switch msg.String() {
+			case "tab":
+				if len(m.suggestions) == 0 {
+					return m, nil
+				}
+				if !m.allowFreeText {
+					m.focusSuggest = true
+					m.answerInput.Blur()
+					return m, nil
+				}
+
+				m.focusSuggest = !m.focusSuggest
+				if m.focusSuggest {
+					m.answerInput.Blur()
+				} else {
+					m.answerInput.Focus()
+				}
+				return m, nil
+			case "up", "k":
+				if m.focusSuggest && len(m.suggestions) > 0 {
+					m.suggestionIdx = max(0, m.suggestionIdx-1)
+					return m, nil
+				}
+			case "down", "j":
+				if m.focusSuggest && len(m.suggestions) > 0 {
+					m.suggestionIdx = min(len(m.suggestions)-1, m.suggestionIdx+1)
+					return m, nil
+				}
 			case "enter":
 				ans := strings.TrimSpace(m.answerInput.Value())
-				if ans == "" {
-					return m, nil
-				}
-				if err := m.eng.PlanningAppendAnswer(ans); err != nil {
-					m.phase = phaseError
-					m.err = err
-					return m, nil
-				}
-				m.answerInput.SetValue("")
-				m.phase = phaseThinking
-				return m, tea.Batch(m.spin.Tick, m.plannerNextCmd())
-			case "1", "2", "3":
-				idx := int(msg.String()[0] - '1')
-				if idx >= 0 && idx < len(m.suggestions) {
-					ans := m.suggestions[idx]
+
+				// Priority:
+				// 1) typed answer (if allowed and not empty and focus is on input)
+				// 2) selected suggestion (if any)
+				// 3) nothing
+				if m.allowFreeText && !m.focusSuggest && ans != "" {
 					if err := m.eng.PlanningAppendAnswer(ans); err != nil {
 						m.phase = phaseError
 						m.err = err
 						return m, nil
 					}
-					m.answerInput.SetValue("")
-					m.phase = phaseThinking
-					return m, tea.Batch(m.spin.Tick, m.plannerNextCmd())
+				} else if len(m.suggestions) > 0 {
+					m.suggestionIdx = clamp(m.suggestionIdx, 0, len(m.suggestions)-1)
+					if err := m.eng.PlanningAppendAnswer(m.suggestions[m.suggestionIdx]); err != nil {
+						m.phase = phaseError
+						m.err = err
+						return m, nil
+					}
+				} else {
+					m.status = "Nothing to send"
+					return m, nil
+				}
+
+				m.status = ""
+				m.answerInput.SetValue("")
+				if m.allowFreeText && !m.focusSuggest {
+					m.answerInput.Focus()
+				}
+				m.phase = phaseThinking
+				return m, tea.Batch(m.spin.Tick, m.plannerNextCmd())
+			default:
+				// Quick pick suggestions with 1-9.
+				if len(msg.String()) == 1 && msg.String()[0] >= '1' && msg.String()[0] <= '9' {
+					idx := int(msg.String()[0] - '1')
+					if idx >= 0 && idx < len(m.suggestions) {
+						if err := m.eng.PlanningAppendAnswer(m.suggestions[idx]); err != nil {
+							m.phase = phaseError
+							m.err = err
+							return m, nil
+						}
+						m.status = ""
+						m.answerInput.SetValue("")
+						m.phase = phaseThinking
+						return m, tea.Batch(m.spin.Tick, m.plannerNextCmd())
+					}
 				}
 			}
 
 			var cmd tea.Cmd
-			m.answerInput, cmd = m.answerInput.Update(msg)
-			return m, cmd
+			if m.allowFreeText && !m.focusSuggest {
+				m.answerInput, cmd = m.answerInput.Update(msg)
+				return m, cmd
+			}
+			return m, nil
 
 		case phasePlan:
-			// nothing special yet
+			switch msg.String() {
+			case "up", "k":
+				m.mainScroll = max(0, m.mainScroll-1)
+				return m, nil
+			case "down", "j":
+				m.mainScroll++
+				return m, nil
+			case "pgup":
+				m.mainScroll = max(0, m.mainScroll-10)
+				return m, nil
+			case "pgdown":
+				m.mainScroll += 10
+				return m, nil
+			case "home":
+				m.mainScroll = 0
+				return m, nil
+			}
 		case phaseThinking:
 			// allow quit while thinking
 		case phaseError:
-			// allow quit
+			switch msg.String() {
+			case "up", "k":
+				m.mainScroll = max(0, m.mainScroll-1)
+				return m, nil
+			case "down", "j":
+				m.mainScroll++
+				return m, nil
+			case "pgup":
+				m.mainScroll = max(0, m.mainScroll-10)
+				return m, nil
+			case "pgdown":
+				m.mainScroll += 10
+				return m, nil
+			case "home":
+				m.mainScroll = 0
+				return m, nil
+			}
 		}
 
 	case spinner.TickMsg:
@@ -231,10 +404,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.phase = phaseError
 			m.err = msg.err
 			m.lastRaw = msg.raw
+			m.status = ""
+			m.mainScroll = 0
 			return m, nil
 		}
 
 		m.lastRaw = msg.raw
+		m.status = ""
+		m.mainScroll = 0
 
 		switch msg.msg.Type {
 		case "QUESTION":
@@ -242,7 +419,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.question = msg.msg.Question
 			m.suggestions = msg.msg.SuggestedAnswers
 			m.allowFreeText = msg.msg.AllowFreeText
-			m.answerInput.Focus()
+			m.suggestionIdx = 0
+			m.focusSuggest = !m.allowFreeText
+			if m.allowFreeText {
+				m.answerInput.Focus()
+			} else {
+				m.answerInput.Blur()
+			}
 			return m, nil
 		case "PLAN":
 			m.phase = phasePlan
@@ -259,59 +442,116 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) View() string {
-	title := lipgloss.NewStyle().Bold(true).Render("loop (planning MVP)")
-	sub := fmt.Sprintf("repo: %s | agent: %s", m.eng.RepoRoot, m.eng.Config.Planning.PlannerAgent)
-	if m.eng.RunID != "" {
-		sub += fmt.Sprintf(" | run: %s", m.eng.RunID)
+	st := styles(m.width)
+	title := st.title.Render("loop")
+
+	phaseLabel := ""
+	switch m.phase {
+	case phaseGoal:
+		phaseLabel = "GOAL"
+	case phaseThinking:
+		phaseLabel = "THINKING"
+	case phaseQuestion:
+		phaseLabel = "QUESTION"
+	case phasePlan:
+		phaseLabel = "PLAN"
+	case phaseError:
+		phaseLabel = "ERROR"
 	}
 
-	header := title + "\n" + sub + "\n" + strings.Repeat("=", min(80, max(10, m.width))) + "\n"
+	repoShort := filepath.Base(m.eng.RepoRoot)
+	sub := fmt.Sprintf("%s  agent:%s", repoShort, m.eng.Config.Planning.PlannerAgent)
+	if m.eng.RunID != "" {
+		sub += fmt.Sprintf("  run:%s", m.eng.RunID)
+	}
+
+	headerLeft := title + st.dim.Render("  "+phaseLabel)
+	header := headerLeft + "\n" + st.dim.Render(sub) + "\n" + st.rule.Render(strings.Repeat("─", clamp(m.width, 10, 200))) + "\n"
+
+	if m.overlay == overlayHelp {
+		body := helpText()
+		return header + st.panel.Render(scrollBlock(body, contentHeight(m.height), m.mainScroll, clamp(m.width-12, 30, 120))) + "\n" + st.footer.Render("esc/q/? close")
+	}
+	if m.overlay == overlayRaw {
+		raw := m.lastRaw
+		if strings.TrimSpace(raw) == "" {
+			raw = "(no raw output yet)"
+		}
+		body := "Raw planner output (JSON):\n\n" + raw
+		return header + st.panel.Render(scrollBlock(body, contentHeight(m.height), m.rawScroll, clamp(m.width-12, 30, 120))) + "\n" + st.footer.Render("esc/q/v close  up/down/pgup/pgdn scroll")
+	}
+
+	footer := st.footer.Render(m.footerHint())
+	if strings.TrimSpace(m.status) != "" {
+		footer = st.footer.Render(st.warn.Render(m.status) + "  " + m.footerHint())
+	}
 
 	switch m.phase {
 	case phaseGoal:
-		return header +
-			"Enter goal/description for the planner:\n\n" +
+		body := st.h1.Render("Goal") + "\n" +
+			st.dim.Render("Describe what you want to achieve. Keep it specific.") + "\n\n" +
 			m.goalInput.View() + "\n\n" +
-			"Keys: Enter start | q quit\n"
+			st.dim.Render("Enter to start  |  ? help  |  v raw  |  n new  |  q quit")
+		return header + st.panel.Render(body) + "\n" + footer
 
 	case phaseThinking:
-		return header +
-			fmt.Sprintf("%s Planning...\n\n", m.spin.View()) +
-			"Keys: q quit | n new\n"
+		body := st.h1.Render("Planning") + "\n" +
+			fmt.Sprintf("%s %s\n\n", st.spin.Render(m.spin.View()), "Thinking...") +
+			st.dim.Render("This can take a while depending on your agent and timeout settings.") + "\n\n" +
+			st.dim.Render("q quit  |  n new  |  ? help  |  v raw")
+		return header + st.panel.Render(body) + "\n" + footer
 
 	case phaseQuestion:
-		body := "Planner question:\n\n" + wrap(m.question, min(80, max(20, m.width-2))) + "\n\n"
+		var b strings.Builder
+		b.WriteString(st.h1.Render("Planner Question"))
+		b.WriteString("\n\n")
+		b.WriteString(wrapPreserveNewlines(m.question, clamp(m.width-12, 30, 120)))
+		b.WriteString("\n\n")
+
 		if len(m.suggestions) > 0 {
-			body += "Suggested:\n"
-			for i := 0; i < len(m.suggestions) && i < 3; i++ {
-				body += fmt.Sprintf("  %d) %s\n", i+1, m.suggestions[i])
-			}
-			body += "\n"
+			b.WriteString(st.h2.Render("Suggested answers"))
+			b.WriteString("\n")
+			b.WriteString(renderSuggestions(st, m.suggestions, m.suggestionIdx, m.focusSuggest))
+			b.WriteString("\n")
 		}
+
 		if !m.allowFreeText {
-			body += "(Free text disabled by planner)\n\n"
+			b.WriteString(st.dim.Render("Free text is disabled by planner. Pick a suggestion.") + "\n\n")
+		} else {
+			if m.focusSuggest {
+				b.WriteString(st.dim.Render("Tab switches focus. Enter sends selected suggestion.") + "\n\n")
+			} else {
+				b.WriteString(st.dim.Render("Tab switches focus. Enter sends typed answer (or suggestion if empty).") + "\n\n")
+			}
+			b.WriteString(st.h2.Render("Your answer"))
+			b.WriteString("\n")
+			b.WriteString(m.answerInput.View())
+			b.WriteString("\n\n")
 		}
-		body += m.answerInput.View() + "\n\n"
-		body += "Keys: Enter send | 1-3 quick answer | n new | q quit\n"
-		return header + body
+
+		b.WriteString(st.dim.Render("enter send  |  tab focus  |  1-9 quick pick  |  v raw  |  ? help  |  n new  |  q quit"))
+		return header + st.panel.Render(b.String()) + "\n" + footer
 
 	case phasePlan:
 		paths := fmt.Sprintf("Saved:\n  %s\n  %s\n", m.eng.Config.Planning.PlanOutput.JSON, m.eng.Config.Planning.PlanOutput.MD)
-		return header +
-			"Plan ready.\n\n" +
-			paths + "\n" +
-			m.planSummary + "\n\n" +
-			"Keys: n new | q quit\n"
+		body := st.h1.Render("Plan Ready") + "\n\n" +
+			st.dim.Render(paths) + "\n" +
+			scrollBlock(m.planSummary, contentHeight(m.height), m.mainScroll, clamp(m.width-12, 30, 120)) + "\n\n" +
+			st.dim.Render("up/down scroll  |  v raw  |  ? help  |  n new  |  q quit")
+		return header + st.panel.Render(body) + "\n" + footer
 
 	case phaseError:
-		raw := ""
+		body := st.h1.Render("Error") + "\n\n" +
+			st.err.Render(m.err.Error()) + "\n\n"
 		if strings.TrimSpace(m.lastRaw) != "" {
-			raw = "\nLast planner output:\n" + truncate(m.lastRaw, 2000) + "\n"
+			body += st.dim.Render("Tip: press v to view raw planner output.") + "\n\n"
 		}
-		return header +
-			lipgloss.NewStyle().Foreground(lipgloss.Color("1")).Render("Error: "+m.err.Error()) +
-			raw +
-			"\nKeys: n new | q quit\n"
+		body += st.dim.Render("up/down scroll  |  v raw  |  ? help  |  n new  |  q quit") + "\n\n"
+		if strings.TrimSpace(m.lastRaw) != "" {
+			body += st.h2.Render("Last output (preview)") + "\n"
+			body += scrollBlock(truncate(m.lastRaw, 4000), contentHeight(m.height), m.mainScroll, clamp(m.width-12, 30, 120))
+		}
+		return header + st.panel.Render(body) + "\n" + footer
 	default:
 		return header + "unknown state\n"
 	}
@@ -394,17 +634,37 @@ func truncate(s string, n int) string {
 	return s[:n] + "..."
 }
 
-func wrap(s string, width int) string {
+func wrapPreserveNewlines(s string, width int) string {
 	s = strings.TrimSpace(s)
+	if width <= 0 {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	var b strings.Builder
+	for i, ln := range lines {
+		ln = strings.TrimRight(ln, " \t")
+		if strings.TrimSpace(ln) == "" {
+			if i != 0 {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		b.WriteString(wrapLine(ln, width))
+		if i != len(lines)-1 {
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+func wrapLine(s string, width int) string {
 	if width <= 0 || len(s) <= width {
 		return s
 	}
-
 	words := strings.Fields(s)
 	if len(words) == 0 {
-		return s
+		return strings.TrimSpace(s)
 	}
-
 	var b strings.Builder
 	line := 0
 	for _, w := range words {
@@ -424,4 +684,162 @@ func wrap(s string, width int) string {
 		line += 1 + len(w)
 	}
 	return b.String()
+}
+
+type uiStyles struct {
+	title  lipgloss.Style
+	h1     lipgloss.Style
+	h2     lipgloss.Style
+	panel  lipgloss.Style
+	dim    lipgloss.Style
+	rule   lipgloss.Style
+	footer lipgloss.Style
+	err    lipgloss.Style
+	warn   lipgloss.Style
+	spin   lipgloss.Style
+
+	sugg      lipgloss.Style
+	suggFocus lipgloss.Style
+	suggSel   lipgloss.Style
+}
+
+func styles(width int) uiStyles {
+	_ = width
+	accent := lipgloss.Color("39")
+	dim := lipgloss.Color("241")
+	err := lipgloss.Color("196")
+	warn := lipgloss.Color("214")
+	spin := lipgloss.Color("45")
+
+	border := lipgloss.RoundedBorder()
+	return uiStyles{
+		title: lipgloss.NewStyle().Bold(true).Foreground(accent),
+		h1:    lipgloss.NewStyle().Bold(true),
+		h2:    lipgloss.NewStyle().Bold(true).Foreground(accent),
+		panel: lipgloss.NewStyle().
+			Border(border).
+			BorderForeground(dim).
+			Padding(1, 2),
+		dim:    lipgloss.NewStyle().Foreground(dim),
+		rule:   lipgloss.NewStyle().Foreground(dim),
+		footer: lipgloss.NewStyle().Foreground(dim),
+		err:    lipgloss.NewStyle().Foreground(err).Bold(true),
+		warn:   lipgloss.NewStyle().Foreground(warn).Bold(true),
+		spin:   lipgloss.NewStyle().Foreground(spin),
+		sugg: lipgloss.NewStyle().
+			Foreground(dim),
+		suggFocus: lipgloss.NewStyle().
+			Foreground(accent),
+		suggSel: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("230")).
+			Background(accent),
+	}
+}
+
+func (m model) footerHint() string {
+	switch m.phase {
+	case phaseGoal:
+		return "enter start  |  ? help  |  q quit"
+	case phaseThinking:
+		return "q quit  |  n new  |  v raw  |  ? help"
+	case phaseQuestion:
+		return "enter send  |  tab focus  |  1-9 pick  |  v raw  |  n new  |  q quit"
+	case phasePlan:
+		return "up/down scroll  |  v raw  |  n new  |  q quit"
+	case phaseError:
+		return "v raw  |  n new  |  q quit"
+	default:
+		return "q quit"
+	}
+}
+
+func renderSuggestions(st uiStyles, sugg []string, sel int, focus bool) string {
+	if len(sugg) == 0 {
+		return ""
+	}
+	sel = clamp(sel, 0, len(sugg)-1)
+	var b strings.Builder
+	for i := 0; i < len(sugg) && i < 9; i++ {
+		prefix := fmt.Sprintf(" %d ", i+1)
+		line := prefix + sugg[i]
+		if i == sel {
+			if focus {
+				b.WriteString(st.suggSel.Render(line))
+			} else {
+				b.WriteString(st.suggFocus.Render("▸" + line))
+			}
+		} else {
+			b.WriteString(st.sugg.Render("  " + line))
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func helpText() string {
+	return strings.TrimSpace(`
+Keys
+
+Global:
+  q, ctrl+c        Quit
+  n               New run (reset)
+  ?               Help
+  v               View raw planner output (if available)
+  esc             Close overlays
+
+Goal:
+  enter           Start planning
+
+Question:
+  tab             Switch focus between typed answer and suggestions
+  up/down         Navigate suggestions (when focused)
+  1-9             Quick pick suggested answer
+  enter           Send (typed answer if allowed and not empty, otherwise selected suggestion)
+
+Plan / Error:
+  up/down, pgup/pgdn, home   Scroll
+`)
+}
+
+func contentHeight(screenH int) int {
+	// Roughly: header (3) + footer (1) + panel border/padding.
+	h := screenH - 8
+	if h < 6 {
+		return 6
+	}
+	return h
+}
+
+func scrollBlock(s string, height int, scroll int, wrapWidth int) string {
+	s = strings.TrimRight(s, "\n")
+	if height <= 0 {
+		return s
+	}
+	s = wrapPreserveNewlines(s, wrapWidth)
+	lines := strings.Split(s, "\n")
+	if len(lines) <= height {
+		return s
+	}
+	if height == 1 {
+		maxScroll := len(lines) - 1
+		scroll = clamp(scroll, 0, maxScroll)
+		return lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(fmt.Sprintf("(%d/%d)", scroll+1, maxScroll+1))
+	}
+
+	maxScroll := len(lines) - (height - 1)
+	scroll = clamp(scroll, 0, maxScroll)
+	main := strings.Join(lines[scroll:scroll+(height-1)], "\n")
+	counter := lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(fmt.Sprintf("(%d/%d)", scroll+1, maxScroll+1))
+	return main + "\n" + counter
+}
+
+func clamp(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
